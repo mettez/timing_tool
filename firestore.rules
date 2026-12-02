@@ -1,0 +1,406 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: users
+    // Document ID: {userId} (matches Firebase Auth UID)
+    // Fields:
+    //   - email: string (required, valid email, 3-254 chars, matches auth token email on create, immutable)
+    //   - name: string (required, non-blank, 1-120 chars, immutable via client rules)
+    //   - organization: string (required, 0-150 chars, may be empty "", immutable via client rules)
+    //   - role: string (required, enum: 'huurder' | 'admin'; MUST be 'huurder' on create;
+    //           updatable only by an existing admin for another user)
+    //   - createdAt: timestamp (required, MUST equal request.time via serverTimestamp() on create, immutable)
+    //
+    // Collection: projects
+    // Document ID: {projectId} (auto-generated Firestore ID)
+    // Fields:
+    //   - title: string (required, non-blank, 1-200 chars)
+    //   - userId: string (required, 1-128 chars, MUST equal request.auth.uid on create, immutable)
+    //   - userEmail: string (required, 0-254 chars, valid email if non-empty, immutable)
+    //   - userName: string (required, 0-120 chars, immutable)
+    //   - organization: string (required, 0-150 chars, may be empty "", immutable)
+    //   - status: string (required, enum: 'concept' | 'goedgekeurd'; MUST be 'concept' on create for
+    //             'huurder', may be 'concept' | 'goedgekeurd' on create for 'admin'; immutable for
+    //             'huurder', updatable by 'admin')
+    //   - formData: map (required, ProductionParams with strict 20-key schema, bounded numbers/strings,
+    //               and shows list <= 100 entries)
+    //   - scheduleData: list (required, SerializedScheduleTask objects, may be empty [], max 500 entries)
+    //   - hasManualEdits: bool (required on create; optional on update for Phase 2 legacy documents,
+    //                     cannot be removed once present)
+    //   - technicianNotes: string (required on create, 0-5000 chars; MUST be '' on create for 'huurder';
+    //                      optional on update for Phase 2 legacy documents, cannot be removed once
+    //                      present; updatable ONLY by 'admin')
+    //   - createdAt: timestamp (required, MUST equal request.time via serverTimestamp() on create, immutable)
+    //   - updatedAt: timestamp (required, MUST equal request.time via serverTimestamp() on create & update)
+    //
+    // Note on Admin Bootstrapping:
+    //   Clients can never self-assign the 'admin' role. The initial admin account
+    //   must be promoted out-of-band (e.g., Firebase Console or Admin SDK) by setting
+    //   users/{uid}.role = 'admin'. Subsequent role changes are performed by existing
+    //   admins via UserManagementModal.tsx.
+    //
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request is from an authenticated user
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the target user document
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if the authenticated user owns the target project document
+    function isProjectOwner() {
+      return isAuthenticated() && resource.data.userId == request.auth.uid;
+    }
+
+    // Verify project owner UID matches caller on create
+    function uidUnchanged() {
+      return request.resource.data.userId == request.auth.uid;
+    }
+
+    // Verify project owner UID is not modified on update
+    function uidNotModified() {
+      return request.resource.data.userId == resource.data.userId;
+    }
+
+    // Check if the authenticated user is an existing admin in /users/{uid}
+    function isAdmin() {
+      return isAuthenticated() &&
+             exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', '') == 'admin';
+    }
+
+    // Validate that all required fields exist on the document
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Validate that the document contains only explicitly allowed fields
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Validate that immutable fields have not changed during an update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate string type and length bounds (Resource Exhaustion / DoS protection)
+    function isValidString(value, minLen, maxLen) {
+      return value is string &&
+             value.size() >= minLen &&
+             value.size() <= maxLen;
+    }
+
+    // Validate numeric type and inclusive range bounds
+    function isValidNumber(value, minVal, maxVal) {
+      return value is number &&
+             value >= minVal &&
+             value <= maxVal;
+    }
+
+    // Validate email format
+    function isValidEmail(email) {
+      return email is string &&
+             email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    // Ensure the email field matches the Firebase Auth token email when present
+    function emailMatchesAuthToken(email) {
+      return !('email' in request.auth.token) ||
+             request.auth.token.email == null ||
+             (request.auth.token.email is string &&
+              email.lower() == request.auth.token.email.lower());
+    }
+
+    // Validate allowed application roles
+    function isValidRole(role) {
+      return role is string && role in ['huurder', 'admin'];
+    }
+
+    // Validate allowed project statuses
+    function isValidProjectStatus(status) {
+      return status is string && status in ['concept', 'goedgekeurd'];
+    }
+
+    // Validate a single ShowTiming entry inside formData.shows
+    function isValidShowTiming(show) {
+      return show is map &&
+             hasOnlyAllowedFields(show, ['id', 'date', 'startTime', 'endTime']) &&
+             hasRequiredFields(show, ['id', 'date', 'startTime', 'endTime']) &&
+             isValidString(show.id, 1, 64) &&
+             isValidString(show.date, 0, 32) &&
+             isValidString(show.startTime, 0, 16) &&
+             isValidString(show.endTime, 0, 16);
+    }
+
+    // Validate ProductionParams formData map
+    function isValidFormData(formData) {
+      return formData is map &&
+             hasOnlyAllowedFields(formData, [
+               'isMusical',
+               'showCount',
+               'shows',
+               'scenesCount',
+               'stageSize',
+               'musicalScenesCount',
+               'micsCount',
+               'hasDressRehearsal',
+               'dressRehearsalDate',
+               'dressRehearsalStartTime',
+               'dressRehearsalEndTime',
+               'hasFixedSoundcheck',
+               'soundcheckDate',
+               'soundcheckStartTime',
+               'soundcheckEndTime',
+               'hasExtraRehearsal',
+               'extraRehearsalName',
+               'extraRehearsalDate',
+               'extraRehearsalStartTime',
+               'extraRehearsalEndTime'
+             ]) &&
+             hasRequiredFields(formData, [
+               'isMusical',
+               'showCount',
+               'shows',
+               'scenesCount',
+               'stageSize',
+               'musicalScenesCount',
+               'micsCount',
+               'hasDressRehearsal',
+               'dressRehearsalDate',
+               'dressRehearsalStartTime',
+               'dressRehearsalEndTime',
+               'hasFixedSoundcheck',
+               'soundcheckDate',
+               'soundcheckStartTime',
+               'soundcheckEndTime',
+               'hasExtraRehearsal',
+               'extraRehearsalName',
+               'extraRehearsalDate',
+               'extraRehearsalStartTime',
+               'extraRehearsalEndTime'
+             ]) &&
+             formData.isMusical is bool &&
+             isValidNumber(formData.showCount, 1, 100) &&
+             formData.shows is list &&
+             formData.shows.size() <= 100 &&
+             (formData.shows.size() == 0 || isValidShowTiming(formData.shows[0])) &&
+             isValidNumber(formData.scenesCount, 0, 10000) &&
+             isValidNumber(formData.stageSize, 0, 100000) &&
+             isValidNumber(formData.musicalScenesCount, 0, 10000) &&
+             isValidNumber(formData.micsCount, 0, 10000) &&
+             formData.hasDressRehearsal is bool &&
+             isValidString(formData.dressRehearsalDate, 0, 32) &&
+             isValidString(formData.dressRehearsalStartTime, 0, 16) &&
+             isValidString(formData.dressRehearsalEndTime, 0, 16) &&
+             formData.hasFixedSoundcheck is bool &&
+             isValidString(formData.soundcheckDate, 0, 32) &&
+             isValidString(formData.soundcheckStartTime, 0, 16) &&
+             isValidString(formData.soundcheckEndTime, 0, 16) &&
+             formData.hasExtraRehearsal is bool &&
+             isValidString(formData.extraRehearsalName, 0, 150) &&
+             isValidString(formData.extraRehearsalDate, 0, 32) &&
+             isValidString(formData.extraRehearsalStartTime, 0, 16) &&
+             isValidString(formData.extraRehearsalEndTime, 0, 16);
+    }
+
+    // Validate a single SerializedScheduleTask entry inside scheduleData
+    function isValidScheduleTask(task) {
+      return task is map &&
+             hasOnlyAllowedFields(task, [
+               'id',
+               'name',
+               'technician',
+               'start',
+               'end',
+               'durationMinutes',
+               'isBreak',
+               'isFixedEvent'
+             ]) &&
+             hasRequiredFields(task, [
+               'id',
+               'name',
+               'technician',
+               'start',
+               'end',
+               'durationMinutes',
+               'isBreak',
+               'isFixedEvent'
+             ]) &&
+             isValidString(task.id, 1, 64) &&
+             isValidString(task.name, 0, 200) &&
+             task.technician is string &&
+             task.technician in ['Licht', 'Geluid', 'Beide'] &&
+             isValidString(task.start, 1, 64) &&
+             isValidString(task.end, 1, 64) &&
+             isValidNumber(task.durationMinutes, -1440, 100000) &&
+             task.isBreak is bool &&
+             task.isFixedEvent is bool;
+    }
+
+    // Validate scheduleData list (may be empty, bounded max size)
+    function isValidScheduleData(scheduleData) {
+      return scheduleData is list &&
+             scheduleData.size() <= 500 &&
+             (scheduleData.size() == 0 || isValidScheduleTask(scheduleData[0]));
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update)
+    // ===============================================================
+
+    function isValidUser(data) {
+      return hasOnlyAllowedFields(data, ['email', 'name', 'organization', 'role', 'createdAt']) &&
+             hasRequiredFields(data, ['email', 'name', 'organization', 'role', 'createdAt']) &&
+             isValidString(data.email, 3, 254) &&
+             isValidEmail(data.email) &&
+             isValidString(data.name, 1, 120) &&
+             data.name.trim().size() >= 1 &&
+             isValidString(data.organization, 0, 150) &&
+             isValidRole(data.role) &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidProject(data) {
+      return hasOnlyAllowedFields(data, [
+               'title',
+               'userId',
+               'userEmail',
+               'userName',
+               'organization',
+               'status',
+               'formData',
+               'scheduleData',
+               'hasManualEdits',
+               'technicianNotes',
+               'createdAt',
+               'updatedAt'
+             ]) &&
+             hasRequiredFields(data, [
+               'title',
+               'userId',
+               'userEmail',
+               'userName',
+               'organization',
+               'status',
+               'formData',
+               'scheduleData',
+               'createdAt',
+               'updatedAt'
+             ]) &&
+             isValidString(data.title, 1, 200) &&
+             data.title.trim().size() >= 1 &&
+             isValidString(data.userId, 1, 128) &&
+             isValidString(data.userEmail, 0, 254) &&
+             (data.userEmail == '' || isValidEmail(data.userEmail)) &&
+             isValidString(data.userName, 0, 120) &&
+             isValidString(data.organization, 0, 150) &&
+             isValidProjectStatus(data.status) &&
+             isValidFormData(data.formData) &&
+             isValidScheduleData(data.scheduleData) &&
+             (!('hasManualEdits' in data) || data.hasManualEdits is bool) &&
+             (!('technicianNotes' in data) || isValidString(data.technicianNotes, 0, 5000)) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /users/{userId} {
+      // Owner can read their own profile (including before document creation on first sign-up).
+      // Existing admins can read any user's profile.
+      allow get: if isOwner(userId) || isAdmin();
+
+      // Only existing admins can list all users (used by UserManagementModal.tsx).
+      allow list: if isAdmin();
+
+      // Only the authenticated owner can create their own profile document.
+      // Role is strictly locked to 'huurder' to prevent self-escalation.
+      allow create: if isOwner(userId) &&
+                       isValidUser(request.resource.data) &&
+                       request.resource.data.role == 'huurder' &&
+                       request.resource.data.createdAt == request.time &&
+                       emailMatchesAuthToken(request.resource.data.email);
+
+      // Only an existing admin can update another user's role (never their own).
+      // Only the 'role' field may change; all other fields remain immutable and valid.
+      allow update: if isAdmin() &&
+                       request.auth.uid != userId &&
+                       request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role']) &&
+                       areImmutableFieldsUnchanged(['email', 'name', 'organization', 'createdAt']) &&
+                       isValidUser(request.resource.data);
+
+      // Client-side user profile deletion is disabled.
+      allow delete: if false;
+    }
+
+    match /projects/{projectId} {
+      // Non-admin users ('huurder') can read/list only their own projects (matched by where('userId', '==', uid)).
+      // Admins can read/list all projects.
+      allow read: if isProjectOwner() || isAdmin();
+
+      // Any authenticated user can create a project owned by themselves with all 12 schema keys.
+      // Non-admin users ('huurder') MUST create with status == 'concept' and technicianNotes == ''.
+      // Admins may create with status in ['concept', 'goedgekeurd'] and valid technicianNotes (0-5000 chars).
+      allow create: if isAuthenticated() &&
+                       isValidProject(request.resource.data) &&
+                       hasRequiredFields(request.resource.data, ['hasManualEdits', 'technicianNotes']) &&
+                       request.resource.data.hasManualEdits is bool &&
+                       request.resource.data.technicianNotes is string &&
+                       uidUnchanged() &&
+                       request.resource.data.createdAt == request.time &&
+                       request.resource.data.updatedAt == request.time &&
+                       (
+                         (request.resource.data.status == 'concept' &&
+                          request.resource.data.technicianNotes == '') ||
+                         isAdmin()
+                       );
+
+      // Owners ('huurder') can update ONLY when status == 'concept' (hard lock on 'goedgekeurd')
+      // and ONLY content fields (never status, technicianNotes, or creator metadata).
+      // Admins can update any project regardless of status (including status and technicianNotes),
+      // while creator metadata and createdAt remain immutable.
+      allow update: if isAuthenticated() &&
+                       isValidProject(request.resource.data) &&
+                       uidNotModified() &&
+                       areImmutableFieldsUnchanged(['userId', 'userEmail', 'userName', 'organization', 'createdAt']) &&
+                       (!('hasManualEdits' in resource.data) || 'hasManualEdits' in request.resource.data) &&
+                       (!('technicianNotes' in resource.data) || 'technicianNotes' in request.resource.data) &&
+                       request.resource.data.updatedAt == request.time &&
+                       (
+                         (isProjectOwner() &&
+                          resource.data.status == 'concept' &&
+                          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['title', 'formData', 'scheduleData', 'hasManualEdits', 'updatedAt']) &&
+                          request.resource.data.status == resource.data.status) ||
+                         (isAdmin() &&
+                          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['title', 'formData', 'scheduleData', 'hasManualEdits', 'technicianNotes', 'status', 'updatedAt']))
+                       );
+
+      // Owners ('huurder') can delete their own projects ONLY when status == 'concept' (hard lock on 'goedgekeurd').
+      // Admins can delete any project regardless of status.
+      allow delete: if (isProjectOwner() && resource.data.status == 'concept') || isAdmin();
+    }
+
+    // ===============================================================
+    // Default Deny (All Other Collections & Subcollections)
+    // ===============================================================
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
